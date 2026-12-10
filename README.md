@@ -19,6 +19,28 @@ Set **Recipe in calendar events** under the integration's **Configure** button (
 
 Recipes are fetched for meals planned from two weeks ago onward, and only re-fetched when they change in Paprika.
 
+### Recipe library (services)
+
+Three read-only actions let a dashboard or script browse your whole recipe library. Each returns data (call them with `response_variable`, or from **Developer tools → Actions** with "Return response") and changes nothing in Paprika. Any Home Assistant user can call them.
+
+- `paprika.list_recipes`: recipes sorted by name, with optional `query` (name or ingredient, any case), `category` (name or uid), `min_rating`, `limit` (default 50, at most 200) and `offset`. Returns `total` and a page of `recipes`, each with `uid`, `name`, `categories`, `rating`, prep/cook/total time, `servings`, `photo` and `planned_on` (the next date it's on the meal plan, or `null`).
+- `paprika.get_recipe`: one recipe by `uid`, with `description`, `notes`, `source`, `source_url`, and `ingredients` and `directions` split into section headers and lines. Each direction step has `timers`: durations found in the text ("10 minutes", "1½ hrs", "25–30 min" counts as 30), with their character offsets. Timers are a best guess from the wording.
+- `paprika.list_categories`: `categories`, each with `uid`, `name`, `parent_uid` and how many recipes are in it.
+
+```yaml
+action: paprika.list_recipes
+data:
+  query: lentil
+  limit: 20
+response_variable: result
+```
+
+Trashed recipes are left out everywhere. All text is plain text (any HTML in a recipe is reduced to its text), so escape it when you display it.
+
+The library syncs in the background: Home Assistant starts as usual, and `list_recipes` returns `syncing: true` with what it has so far until the first sync finishes. A large library takes a few minutes the first time. After that, the library is saved, and only recipes that changed in Paprika are fetched again, when the 15-minute poll sees a change.
+
+**Photos** are downloaded once, resized to at most 1024 px, and kept in `<config>/paprika_photos/` (not under `www`, so they aren't public). The `photo` field is a signed link to `/api/paprika/photo/<uid>` that works in a plain `<img>` tag for 24 hours; call the action again for a fresh one. Without the signature, or a logged-in session, the photo is refused. Recipes without a photo have `photo: null`.
+
 ### Grocery Lists
 
 The integration exposes each grocery list from your Paprika account as a 'todo list' entity in Home Assistant. 

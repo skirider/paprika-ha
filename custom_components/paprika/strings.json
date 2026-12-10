@@ -37,5 +37,61 @@
         "html": "HTML"
       }
     }
+  },
+  "services": {
+    "list_recipes": {
+      "name": "List recipes",
+      "description": "Lists the recipes in your Paprika library, sorted by name. Trashed recipes are left out. Read-only.",
+      "fields": {
+        "query": {
+          "name": "Search",
+          "description": "Text to find in a recipe's name or ingredients, ignoring case. Cut to 100 characters."
+        },
+        "category": {
+          "name": "Category",
+          "description": "Only recipes in this category, by name or uid."
+        },
+        "min_rating": {
+          "name": "Minimum rating",
+          "description": "Only recipes rated at least this many stars (0-5)."
+        },
+        "limit": {
+          "name": "Limit",
+          "description": "How many recipes to return, at most 200."
+        },
+        "offset": {
+          "name": "Offset",
+          "description": "How many matching recipes to skip, for paging."
+        },
+        "config_entry_id": {
+          "name": "Paprika account",
+          "description": "Which account to read. Only needed when more than one is set up."
+        }
+      }
+    },
+    "get_recipe": {
+      "name": "Get recipe",
+      "description": "Returns one recipe as structured plain text: ingredients and directions split into sections, with cooking timers found in each step. Read-only.",
+      "fields": {
+        "uid": {
+          "name": "Recipe",
+          "description": "The recipe's uid, from List recipes."
+        },
+        "config_entry_id": {
+          "name": "Paprika account",
+          "description": "Which account to read. Only needed when more than one is set up."
+        }
+      }
+    },
+    "list_categories": {
+      "name": "List categories",
+      "description": "Lists your Paprika recipe categories, each with how many recipes are in it. Read-only.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Paprika account",
+          "description": "Which account to read. Only needed when more than one is set up."
+        }
+      }
+    }
   }
 }

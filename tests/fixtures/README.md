@@ -12,7 +12,14 @@ one, and keep the output anonymised.
 - `meals.json`: 2 meals from before 2025 (for the date cutoff) and 9 recent ones,
   covering notes-only meals, more than one meal type, and a same-day pair.
 - `recipe_<uid>.json`: the full recipes behind 3 of those meals.
-- `recipes.json`: uid/hash list for those recipes plus 2 others.
+- `recipes.json`: uid/hash list for those recipes plus 2 others, which return 404
+  in the fake (standing in for a recipe listed but not served).
+- `categories.json`: **not captured.** Written by hand for the recipe library, in the
+  shape described in the API gist (`uid`, `name`, `order_flag`, `parent_uid`), using
+  the category uids the fixture recipes refer to. Replace it with a capture when one
+  is made.
+- Recipe `photo_url`s point at `https://example.com/photos/`, which the fake serves
+  as a stand-in for Paprika's signed S3 links.
 
 ## API behaviour verified against the live account (2026-11-15)
 

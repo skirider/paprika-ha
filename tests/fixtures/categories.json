@@ -1,0 +1,22 @@
+{
+  "result": [
+    {
+      "uid": "2204F3F5-DA0C-B84D-AC70-B0082D254050",
+      "name": "Category 1",
+      "order_flag": 0,
+      "parent_uid": null
+    },
+    {
+      "uid": "EE0826DE-CE75-28F5-75AF-2E5FB5CA053B",
+      "name": "Category 2",
+      "order_flag": 1,
+      "parent_uid": null
+    },
+    {
+      "uid": "F4641D7C-DA72-0ECF-A2D2-227965724DDC",
+      "name": "Category 3",
+      "order_flag": 2,
+      "parent_uid": "EE0826DE-CE75-28F5-75AF-2E5FB5CA053B"
+    }
+  ]
+}

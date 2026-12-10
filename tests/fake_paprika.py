@@ -7,12 +7,15 @@ verified against a live account (see tests/fixtures/README.md):
 - A grocery POST bumps `groceries` once per item, and `"deleted": true` removes it.
 - Edits made "in the app" (`edit`, `edit_recipe`) bump only that entity's counter.
 - Unknown endpoints return 404 with `{"error": ...}`.
+- Recipe photos are served from `PHOTO_HOST`, standing in for the signed S3 links in
+  `photo_url`, and need no Paprika token.
 
 Every request is logged in `requests`, so tests can assert on which calls were made.
 """
 
 import copy
 import gzip
+import io
 from http import HTTPStatus
 import json
 from pathlib import Path
@@ -27,11 +30,14 @@ from yarl import URL
 FIXTURES = Path(__file__).parent / "fixtures"
 API_V2 = "/api/v2/"
 
+PHOTO_HOST = "https://example.com/photos/"
+
 TOKEN = "fake-token"
 EMAIL = "cook@example.com"
 PASSWORD = "correct horse"
 
 LIST_ENTITIES = (
+    "categories",
     "groceries",
     "grocerylists",
     "groceryaisles",
@@ -57,6 +63,13 @@ class FakePaprika:
             p.stem.removeprefix("recipe_"): json.loads(p.read_text())["result"]
             for p in FIXTURES.glob("recipe_*.json")
         }
+        # Photos by file name under PHOTO_HOST. The fixtures' photo_urls point here.
+        self.photos: dict[str, bytes] = {
+            r["photo_url"].removeprefix(PHOTO_HOST): jpeg()
+            for r in self.recipes.values()
+            if r.get("photo_url")
+        }
+        self.photo_requests: list[tuple[str, dict]] = []
         self.requests: list[tuple[str, str]] = []
         self.posted: dict[str, list[list[dict]]] = {}
         self._failures: dict[str, int | BaseException] = {}
@@ -88,6 +101,15 @@ class FakePaprika:
             if item["uid"] == uid:
                 item["hash"] = new_hash
         self.status["recipes"] += 1
+
+    def add_recipe(self, **fields: Any) -> str:
+        """Add a recipe in the app: listed in `sync/recipes`, `recipes` counter bumped."""
+        uid = fields.get("uid") or secrets.token_hex(16).upper()
+        template = load_fixture("recipe_96F85648-C1F5-0AE4-75CC-AE712419A1B6")
+        self.recipes[uid] = {**template, **fields, "uid": uid, "hash": secrets.token_hex(8)}
+        self.data["recipes"].append({"uid": uid, "hash": self.recipes[uid]["hash"]})
+        self.status["recipes"] += 1
+        return uid
 
     def meal_with_recipe(self) -> dict:
         """A planned meal whose full recipe is in the fixtures."""
@@ -127,6 +149,14 @@ class FakePaprika:
             return _ok(True)
         return _error(404, "Not found.")
 
+    def handle_photo(self, url: URL, **kwargs: Any) -> CallbackResult:
+        """Serve a photo from the stand-in S3 host."""
+        self.photo_requests.append((str(url), dict(kwargs.get("headers") or {})))
+        photo = self.photos.get(str(url.with_query(None)).removeprefix(PHOTO_HOST))
+        if photo is None:
+            return CallbackResult(status=403, body=b"AccessDenied")
+        return CallbackResult(status=200, body=photo, content_type="image/jpeg")
+
     def _login(self, form: Any) -> CallbackResult:
         if isinstance(form, (bytes, str)):
             form = {
@@ -147,6 +177,15 @@ class FakePaprika:
             if not item.get("deleted"):
                 groceries.append(item)
             self.status["groceries"] += 1
+
+
+def jpeg(size: tuple[int, int] = (2000, 1500)) -> bytes:
+    """A JPEG of the given size, as a recipe photo."""
+    from PIL import Image  # noqa: PLC0415
+
+    out = io.BytesIO()
+    Image.new("RGB", size, (200, 80, 40)).save(out, "JPEG")
+    return out.getvalue()
 
 
 def decode_sync_body(body: bytes, content_type: str) -> Any:

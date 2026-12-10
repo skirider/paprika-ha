@@ -347,3 +347,35 @@ async def test_get_recipes_retries_failed_recipe_while_counter_unchanged(
 
     assert uid in recipes
     assert paprika.paths() == ["sync/status", f"sync/recipe/{uid}"]
+
+
+async def test_get_all_recipes_skips_listed_recipe_that_is_not_served_until_it_changes(
+    client: PaprikaApi, paprika: FakePaprika
+) -> None:
+    await client.refresh_status()
+    recipes, failed = await client.get_all_recipes()
+    assert set(recipes) == set(paprika.recipes)
+    assert failed == 0
+    missing = {i["uid"] for i in paprika.data["recipes"]} - set(paprika.recipes)
+    assert set(client.missing_recipes) == missing
+
+    paprika.add_recipe(name="New")
+    await client.refresh_status()
+    paprika.requests.clear()
+    await client.get_all_recipes()
+
+    assert [p for p in paprika.paths() if p.startswith("sync/recipe/")] == [
+        f"sync/recipe/{paprika.data['recipes'][-1]['uid']}"
+    ]
+
+
+async def test_get_recipes_keeps_library_recipes_it_was_not_asked_for(
+    client: PaprikaApi, paprika: FakePaprika
+) -> None:
+    await client.get_all_recipes()
+    one = next(iter(paprika.recipes))
+
+    recipes = await client.get_recipes({one})
+
+    assert set(recipes) == {one}
+    assert set(client.recipe_cache) == set(paprika.recipes)
