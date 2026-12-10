@@ -75,6 +75,24 @@ def _resize_jpeg(data: bytes) -> bytes:
         return out.getvalue()
 
 
+class PhotoTooLargeError(Exception):
+    """A photo is over PHOTO_MAX_BYTES."""
+
+
+async def read_limited(content: aiohttp.StreamReader, max_bytes: int) -> bytes:
+    """Read a response body to the end, refusing one over `max_bytes`.
+
+    StreamReader.read(n) returns as soon as any data arrives, so a single read of
+    a large photo can return only its first chunk.
+    """
+    data = bytearray()
+    while chunk := await content.read(64 * 1024):
+        data += chunk
+        if len(data) > max_bytes:
+            raise PhotoTooLargeError
+    return bytes(data)
+
+
 class RecipeLibrary:
     """Every recipe and category in the account, kept in sync in the background."""
 
@@ -175,11 +193,14 @@ class RecipeLibrary:
         await self.hass.async_add_executor_job(self.photo_dir.mkdir, 0o700, True, True)
         on_disk = await self.hass.async_add_executor_job(self._list_photos)
         limit = asyncio.Semaphore(PHOTO_DOWNLOAD_CONCURRENCY)
+        failures: dict[str, str] = {}
 
         async def download(name: str, recipe: Recipe) -> None:
             async with limit:
-                if await self._async_download_photo(name, recipe):
+                if (error := await self._async_download_photo(name, recipe)) is None:
                     on_disk.add(name)
+                else:
+                    failures[recipe["uid"]] = error
 
         await asyncio.gather(
             *(
@@ -188,35 +209,55 @@ class RecipeLibrary:
                 if name not in on_disk and recipe.get("photo_url")
             )
         )
+        if failures:
+            # One line per sync, not per photo: a library can have hundreds.
+            _LOGGER.warning(
+                "Could not download %s recipe photos, will retry on the next sync: %s",
+                len(failures),
+                ", ".join(f"{uid} ({error})" for uid, error in list(failures.items())[:5]),
+            )
         unused = on_disk - set(wanted)
         await self.hass.async_add_executor_job(self._remove_photos, unused)
         self._photos = on_disk - unused
 
-    async def _async_download_photo(self, name: str, recipe: Recipe) -> bool:
-        # photo_url is a signed S3 link: it is never logged, and the Paprika token is
-        # never sent with it (HA's shared session, not PaprikaApi's).
-        session = async_get_clientsession(self.hass)
+    async def _async_download_photo(self, name: str, recipe: Recipe) -> str | None:
+        """Download, resize and save one photo. Returns None, or why it failed.
+
+        photo_url is a signed S3 link that expires, so a saved one (or one fetched
+        early in a long first sync) can be refused with 400 or 403. Then the recipe
+        is fetched again for a fresh link, once. Seen on a live account on 2026-12-10:
+        many links from a first sync of ~160 recipes were refused with 403 by the
+        time the photos were downloaded.
+        """
         try:
-            async with asyncio.timeout(PHOTO_TIMEOUT):
-                response = await session.get(recipe["photo_url"])
-                response.raise_for_status()
-                data = await response.content.read(PHOTO_MAX_BYTES + 1)
-            if len(data) > PHOTO_MAX_BYTES:
-                _LOGGER.warning("Photo for recipe %s is too large, skipping", recipe["uid"])
-                return False
+            try:
+                data = await self._async_fetch_photo(recipe["photo_url"])
+            except aiohttp.ClientResponseError as err:
+                if err.status not in (400, 403):
+                    raise
+                fresh = await self.client.get_recipe(recipe["uid"])
+                if fresh.get("hash") == recipe.get("hash"):
+                    self.client.recipe_cache[recipe["uid"]] = fresh
+                if not fresh.get("photo_url") or _photo_file(fresh) != name:
+                    return "no photo link"
+                data = await self._async_fetch_photo(fresh["photo_url"])
             jpeg = await self.hass.async_add_executor_job(_resize_jpeg, data)
             await self.hass.async_add_executor_job(self._write_photo, name, jpeg)
         except aiohttp.ClientResponseError as err:
-            _LOGGER.warning(
-                "Could not download photo for recipe %s: HTTP %s", recipe["uid"], err.status
-            )
-            return False
+            return f"HTTP {err.status}"
         except Exception as err:  # one bad photo must not stop the sync
-            _LOGGER.warning(
-                "Could not download photo for recipe %s: %s", recipe["uid"], type(err).__name__
-            )
-            return False
-        return True
+            # Never str(err): aiohttp errors include the signed URL.
+            return type(err).__name__
+        return None
+
+    async def _async_fetch_photo(self, url: str) -> bytes:
+        # The Paprika token is never sent with a photo link (HA's shared session,
+        # not PaprikaApi's), and the link itself is never logged.
+        session = async_get_clientsession(self.hass)
+        async with asyncio.timeout(PHOTO_TIMEOUT):
+            response = await session.get(url)
+            response.raise_for_status()
+            return await read_limited(response.content, PHOTO_MAX_BYTES)
 
     def _write_photo(self, name: str, jpeg: bytes) -> None:
         tmp = self.photo_dir / f"{name}.tmp"
