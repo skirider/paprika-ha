@@ -35,7 +35,8 @@ async def _set_up(hass: HomeAssistant, options: dict | None = None) -> MockConfi
     )
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    # Includes the recipe library's first sync, which runs in the background.
+    await hass.async_block_till_done(wait_background_tasks=True)
     return entry
 
 

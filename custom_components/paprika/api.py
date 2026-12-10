@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import io
 import json
@@ -13,6 +14,12 @@ import aiohttp
 _LOGGER = logging.getLogger(__name__)
 
 START_DATE_FILTER = date(2025, 1, 1)  # Only process meals after this date (see issue #13)
+
+# Recipes come one request per recipe, so a full library fetch is limited to this
+# many requests at once, and a failed one is retried after BACKOFF, 2 x BACKOFF, ...
+RECIPE_FETCH_CONCURRENCY = 4
+RECIPE_FETCH_ATTEMPTS = 3
+RECIPE_FETCH_BACKOFF = 2.0  # seconds
 
 MealId = NewType("MealId", str)
 RecipeID = NewType("RecipeID", str)
@@ -57,10 +64,16 @@ class PlannedMeal(TypedDict):
     is_ingredient: bool
 
 
-class Recipe(TypedDict):
+class Recipe(TypedDict, total=False):
     uid: RecipeID
     hash: str
     name: str
+    description: str
+    categories: list[str]  # category uids
+    rating: int
+    in_trash: bool
+    photo_hash: str | None
+    photo_url: str | None  # a signed S3 link: never log it or pass it on
     ingredients: str
     directions: str
     notes: str
@@ -70,6 +83,13 @@ class Recipe(TypedDict):
     total_time: str
     source: str
     source_url: str
+
+
+class Category(TypedDict):
+    uid: str
+    name: str
+    order_flag: int
+    parent_uid: str | None
 
 
 class GroceryList(TypedDict):
@@ -123,6 +143,9 @@ class PaprikaApi:
         self.session = aiohttp.ClientSession("https://www.paprikaapp.com/api/v2/")
         self.session.headers["authorization"] = f"Bearer {self.access_token}"
         self._recipe_cache: dict[RecipeID, Recipe] = {}
+        # Recipes listed in sync/recipes that returned 404, by the hash listed at the
+        # time, so they aren't asked for again until they change.
+        self._missing_recipes: dict[RecipeID, str] = {}
         # The last sync/status read, and each list endpoint's last result with the
         # status counter it was read at. See _cached.
         self._status: SyncStatus | None = None
@@ -216,6 +239,34 @@ class PaprikaApi:
         _LOGGER.debug("Got %s meals from API", len(meals))
         return meals
 
+    @property
+    def status(self) -> SyncStatus | None:
+        """The last sync/status read by refresh_status, if any."""
+        return self._status
+
+    @property
+    def recipe_cache(self) -> dict[RecipeID, Recipe]:
+        """Every recipe fetched so far that is still in the account, by uid."""
+        return self._recipe_cache
+
+    @property
+    def missing_recipes(self) -> dict[RecipeID, str]:
+        """Recipes listed but not served (404), by the hash listed when they were asked for."""
+        return self._missing_recipes
+
+    def seed_recipe_cache(
+        self, recipes: dict[RecipeID, Recipe], missing: dict[RecipeID, str] | None = None
+    ) -> None:
+        """Start the recipe cache from a saved copy, so unchanged recipes aren't refetched."""
+        for uid, recipe in recipes.items():
+            if recipe.get("hash"):
+                self._recipe_cache.setdefault(uid, recipe)
+        for uid, recipe_hash in (missing or {}).items():
+            self._missing_recipes.setdefault(uid, recipe_hash)
+
+    async def get_categories(self) -> list[Category]:
+        return await self._get_cached_list("categories")
+
     async def get_recipe_hashes(self) -> dict[RecipeID, str]:
         """Get the hash of every recipe, to tell which ones changed."""
         return {item["uid"]: item["hash"] for item in await self._get_cached_list("recipes")}
@@ -233,26 +284,90 @@ class PaprikaApi:
         recipes are cached by the hash Paprika lists for each one. A recipe that
         fails to fetch or times out falls back to its cached copy, if there is
         one, and is retried on the next call because its hash still differs.
-        Recipes no longer asked for are dropped from the cache.
+        Recipes no longer in the account are dropped from the cache.
+        """
+        recipes, _ = await self._refresh_recipes(uids, attempts=1)
+        return recipes
+
+    async def get_all_recipes(
+        self, on_fetched: Callable[[], None] | None = None
+    ) -> tuple[dict[RecipeID, Recipe], int]:
+        """Get every recipe in the account, trashed ones included.
+
+        Fetches only new or changed recipes (by hash), at most
+        RECIPE_FETCH_CONCURRENCY at once, retrying each with backoff. Returns the
+        recipes and the number that couldn't be fetched; those keep their cached
+        copy, if any, and are retried on the next call. `on_fetched` is called
+        after each recipe is fetched, so a caller can save progress.
         """
         hashes = await self.get_recipe_hashes()
-        recipes: dict[RecipeID, Recipe] = {}
-        for uid in uids:
-            if uid not in hashes:
-                # A planned meal can point at a recipe that was deleted.
-                continue
-            cached = self._recipe_cache.get(uid)
-            if cached and cached.get("hash") == hashes[uid]:
-                recipes[uid] = cached
-                continue
+        return await self._refresh_recipes(
+            set(hashes), attempts=RECIPE_FETCH_ATTEMPTS, on_fetched=on_fetched, hashes=hashes
+        )
+
+    async def _refresh_recipes(
+        self,
+        uids: set[RecipeID],
+        attempts: int,
+        on_fetched: Callable[[], None] | None = None,
+        hashes: dict[RecipeID, str] | None = None,
+    ) -> tuple[dict[RecipeID, Recipe], int]:
+        if hashes is None:
+            hashes = await self.get_recipe_hashes()
+        # A planned meal can point at a recipe that was deleted.
+        wanted = [uid for uid in uids if uid in hashes]
+        stale = [
+            uid
+            for uid in wanted
+            if self._recipe_cache.get(uid, {}).get("hash") != hashes[uid]
+            and self._missing_recipes.get(uid) != hashes[uid]
+        ]
+        limit = asyncio.Semaphore(RECIPE_FETCH_CONCURRENCY)
+        failed = 0
+
+        async def fetch(uid: RecipeID) -> None:
+            nonlocal failed
+            async with limit:
+                try:
+                    recipe = await self._get_recipe_with_backoff(uid, attempts)
+                except aiohttp.ClientResponseError as err:
+                    _LOGGER.warning("Could not fetch recipe %s: %s", uid, err)
+                    # Listed but not served: skip it until its hash changes.
+                    if err.status == 404:
+                        self._missing_recipes[uid] = hashes[uid]
+                    else:
+                        failed += 1
+                    return
+                except (aiohttp.ClientError, TimeoutError) as err:
+                    _LOGGER.warning("Could not fetch recipe %s: %s", uid, err)
+                    failed += 1
+                    return
+            self._recipe_cache[uid] = recipe
+            if on_fetched:
+                on_fetched()
+
+        await asyncio.gather(*(fetch(uid) for uid in stale))
+        self._recipe_cache = {
+            uid: recipe for uid, recipe in self._recipe_cache.items() if uid in hashes
+        }
+        self._missing_recipes = {
+            uid: h for uid, h in self._missing_recipes.items() if hashes.get(uid) == h
+        }
+        recipes = {uid: self._recipe_cache[uid] for uid in wanted if uid in self._recipe_cache}
+        return recipes, failed
+
+    async def _get_recipe_with_backoff(self, uid: RecipeID, attempts: int) -> Recipe:
+        for attempt in range(attempts):
             try:
-                recipes[uid] = await self.get_recipe(uid)
-            except (aiohttp.ClientError, TimeoutError) as err:
-                _LOGGER.warning("Could not fetch recipe %s: %s", uid, err)
-                if cached:
-                    recipes[uid] = cached
-        self._recipe_cache = recipes
-        return recipes
+                return await self.get_recipe(uid)
+            except aiohttp.ClientResponseError as err:
+                if err.status == 404 or attempt == attempts - 1:
+                    raise
+            except (aiohttp.ClientError, TimeoutError):
+                if attempt == attempts - 1:
+                    raise
+            await asyncio.sleep(RECIPE_FETCH_BACKOFF * 2**attempt)
+        raise TimeoutError  # unreachable: attempts >= 1
 
     async def get_groceries(self) -> list[GroceryListItem]:
         """Get grocery list items, for all lists."""

@@ -1,0 +1,52 @@
+list_recipes:
+  fields:
+    query:
+      example: "lentil"
+      selector:
+        text:
+    category:
+      example: "Dinner"
+      selector:
+        text:
+    min_rating:
+      selector:
+        number:
+          min: 0
+          max: 5
+          mode: box
+    limit:
+      default: 50
+      selector:
+        number:
+          min: 1
+          max: 200
+          mode: box
+    offset:
+      default: 0
+      selector:
+        number:
+          min: 0
+          mode: box
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: paprika
+
+get_recipe:
+  fields:
+    uid:
+      required: true
+      example: "96F85648-C1F5-0AE4-75CC-AE712419A1B6"
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: paprika
+
+list_categories:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: paprika
