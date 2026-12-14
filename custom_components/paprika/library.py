@@ -154,12 +154,14 @@ class RecipeLibrary:
         except (aiohttp.ClientError, TimeoutError) as err:
             _LOGGER.warning("Could not sync the recipe library, will retry: %s", err)
             return
-        await self._async_update_photos(recipes)
+        photos_failed = await self._async_update_photos(recipes)
         await self._store.async_save(self._data_to_save())
         if failed:
             _LOGGER.warning("%s recipes could not be fetched, will retry on the next poll", failed)
-        else:
-            self._synced_at = counters
+        if failed or photos_failed:
+            # Leave the library unsynced, so the next poll retries just what's missing.
+            return
+        self._synced_at = counters
         _LOGGER.debug("Recipe library synced: %s recipes", len(recipes))
 
     @callback
@@ -184,8 +186,11 @@ class RecipeLibrary:
             return set()
         return {p.name for p in self.photo_dir.glob("*.jpg")}
 
-    async def _async_update_photos(self, recipes: dict[RecipeID, Recipe]) -> None:
-        """Download photos new since the last sync, and drop ones no recipe uses."""
+    async def _async_update_photos(self, recipes: dict[RecipeID, Recipe]) -> int:
+        """Download photos new since the last sync, and drop ones no recipe uses.
+
+        Returns how many photos couldn't be downloaded.
+        """
         wanted: dict[str, Recipe] = {}
         for recipe in recipes.values():
             if not recipe.get("in_trash") and (name := _photo_file(recipe)):
@@ -212,13 +217,14 @@ class RecipeLibrary:
         if failures:
             # One line per sync, not per photo: a library can have hundreds.
             _LOGGER.warning(
-                "Could not download %s recipe photos, will retry on the next sync: %s",
+                "Could not download %s recipe photos, will retry on the next poll: %s",
                 len(failures),
                 ", ".join(f"{uid} ({error})" for uid, error in list(failures.items())[:5]),
             )
         unused = on_disk - set(wanted)
         await self.hass.async_add_executor_job(self._remove_photos, unused)
         self._photos = on_disk - unused
+        return len(failures)
 
     async def _async_download_photo(self, name: str, recipe: Recipe) -> str | None:
         """Download, resize and save one photo. Returns None, or why it failed.
@@ -235,7 +241,9 @@ class RecipeLibrary:
             except aiohttp.ClientResponseError as err:
                 if err.status not in (400, 403):
                     raise
-                fresh = await self.client.get_recipe(recipe["uid"])
+                # Many links can expire at once, so this backs off like a sync
+                # (Paprika answers 429 to a burst: seen live 2026-12-14).
+                fresh = await self.client.get_recipe_with_retry(recipe["uid"])
                 if fresh.get("hash") == recipe.get("hash"):
                     self.client.recipe_cache[recipe["uid"]] = fresh
                 if not fresh.get("photo_url") or _photo_file(fresh) != name:

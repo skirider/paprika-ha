@@ -356,6 +356,10 @@ class PaprikaApi:
         recipes = {uid: self._recipe_cache[uid] for uid in wanted if uid in self._recipe_cache}
         return recipes, failed
 
+    async def get_recipe_with_retry(self, uid: RecipeID) -> Recipe:
+        """Fetch one recipe, retrying with backoff like a full sync does."""
+        return await self._get_recipe_with_backoff(uid, RECIPE_FETCH_ATTEMPTS)
+
     async def _get_recipe_with_backoff(self, uid: RecipeID, attempts: int) -> Recipe:
         for attempt in range(attempts):
             try:
