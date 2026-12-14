@@ -1,9 +1,13 @@
 """Tests for the recipe library services and photo view, run through Home Assistant."""
 
+import asyncio
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
+
+from aiohttp import StreamReader
 
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
@@ -14,6 +18,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry, async_
 
 from custom_components.paprika import api
 from custom_components.paprika.const import DOMAIN
+from custom_components.paprika.library import PhotoTooLargeError, read_limited
 
 from .fake_paprika import EMAIL, TOKEN, FakePaprika
 
@@ -406,3 +411,62 @@ async def test_failed_photo_download_leaves_photo_null(
     recipe = await _call(hass, "get_recipe", uid=BANANA_BREAD)
 
     assert recipe["photo"] is None
+
+
+async def test_expired_photo_link_is_refreshed_from_the_recipe(
+    hass: HomeAssistant, paprika: FakePaprika, hass_storage: dict[str, Any]
+) -> None:
+    saved = {uid: dict(recipe) for uid, recipe in paprika.recipes.items()}
+    saved[BANANA_BREAD]["photo_url"] = "https://example.com/photos/expired.jpg"
+    hass_storage[f"{DOMAIN}.abc.library"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": f"{DOMAIN}.abc.library",
+        "data": {"recipes": saved, "missing": {}, "categories": []},
+    }
+
+    await _set_up(hass)
+
+    # Only the recipe with the expired link is fetched again (the others are the
+    # two listed-but-missing fixtures, which weren't in the saved library).
+    assert f"sync/recipe/{BANANA_BREAD}" in _recipe_fetches(paprika)
+    assert f"sync/recipe/{FLAPJACKS}" not in _recipe_fetches(paprika)
+    assert (await _call(hass, "get_recipe", uid=BANANA_BREAD))["photo"] is not None
+
+
+async def test_photo_failures_are_logged_once_per_sync(
+    hass: HomeAssistant, paprika: FakePaprika, caplog: pytest.LogCaptureFixture
+) -> None:
+    paprika.photos.clear()
+
+    await _set_up(hass)
+
+    lines = [
+        r
+        for r in caplog.records
+        if r.name == "custom_components.paprika.library" and r.levelname == "WARNING"
+    ]
+    assert len(lines) == 1
+    assert "Could not download 2 recipe photos" in lines[0].getMessage()
+    assert "/photos/" not in lines[0].getMessage()
+
+
+async def test_photo_body_is_read_to_the_end_across_chunks() -> None:
+    reader = StreamReader(Mock(_reading_paused=False), 2**16)
+    reader.feed_data(b"first chunk ")
+    # The rest arrives after reading has started, as over a real network.
+    reading = asyncio.ensure_future(read_limited(reader, 1000))
+    await asyncio.sleep(0)
+    reader.feed_data(b"second chunk")
+    reader.feed_eof()
+
+    assert await reading == b"first chunk second chunk"
+
+
+async def test_photo_over_the_size_limit_is_refused() -> None:
+    reader = StreamReader(Mock(_reading_paused=False), 2**16)
+    reader.feed_data(b"x" * 11)
+    reader.feed_eof()
+
+    with pytest.raises(PhotoTooLargeError):
+        await read_limited(reader, 10)

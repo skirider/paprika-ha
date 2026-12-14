@@ -154,7 +154,7 @@ class FakePaprika:
         self.photo_requests.append((str(url), dict(kwargs.get("headers") or {})))
         photo = self.photos.get(str(url.with_query(None)).removeprefix(PHOTO_HOST))
         if photo is None:
-            return CallbackResult(status=403, body=b"AccessDenied")
+            return CallbackResult(status=403, reason="Forbidden", body=b"AccessDenied")
         return CallbackResult(status=200, body=photo, content_type="image/jpeg")
 
     def _login(self, form: Any) -> CallbackResult:
