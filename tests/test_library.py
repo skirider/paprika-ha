@@ -470,3 +470,45 @@ async def test_photo_over_the_size_limit_is_refused() -> None:
 
     with pytest.raises(PhotoTooLargeError):
         await read_limited(reader, 10)
+
+
+async def test_failed_photo_is_retried_on_next_poll(
+    hass: HomeAssistant, paprika: FakePaprika, freezer: FrozenDateTimeFactory
+) -> None:
+    photos = dict(paprika.photos)
+    paprika.photos.clear()
+    await _set_up(hass)
+    assert (await _call(hass, "get_recipe", uid=BANANA_BREAD))["photo"] is None
+    paprika.photos.update(photos)
+    paprika.requests.clear()
+
+    freezer.tick(POLL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert (await _call(hass, "get_recipe", uid=BANANA_BREAD))["photo"] is not None
+    assert _recipe_fetches(paprika) == [], "a photo retry refetches no unchanged recipe"
+
+
+async def test_expired_photo_link_refresh_backs_off_when_rate_limited(
+    hass: HomeAssistant,
+    paprika: FakePaprika,
+    hass_storage: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(api, "RECIPE_FETCH_BACKOFF", 0)
+    saved = {uid: dict(recipe) for uid, recipe in paprika.recipes.items()}
+    saved[BANANA_BREAD]["photo_url"] = "https://example.com/photos/expired.jpg"
+    hass_storage[f"{DOMAIN}.abc.library"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": f"{DOMAIN}.abc.library",
+        "data": {"recipes": saved, "missing": {}, "categories": []},
+    }
+    path = f"sync/recipe/{BANANA_BREAD}"
+    paprika.fail(path, 429, times=1)
+
+    await _set_up(hass)
+
+    assert _recipe_fetches(paprika).count(path) == 2
+    assert (await _call(hass, "get_recipe", uid=BANANA_BREAD))["photo"] is not None

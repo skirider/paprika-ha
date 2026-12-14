@@ -73,6 +73,7 @@ class FakePaprika:
         self.requests: list[tuple[str, str]] = []
         self.posted: dict[str, list[list[dict]]] = {}
         self._failures: dict[str, int | BaseException] = {}
+        self._failures_left: dict[str, int] = {}
 
     # Test helpers
 
@@ -80,9 +81,14 @@ class FakePaprika:
         """The paths requested so far with `method`, in order."""
         return [p for m, p in self.requests if m == method]
 
-    def fail(self, path: str, error: int | BaseException = 500) -> None:
-        """Make `path` return an HTTP error status, or raise an exception, from now on."""
+    def fail(self, path: str, error: int | BaseException = 500, times: int | None = None) -> None:
+        """Make `path` return an HTTP error status, or raise an exception.
+
+        From now on, or for the next `times` requests only.
+        """
         self._failures[path] = error
+        if times is not None:
+            self._failures_left[path] = times
 
     def recover(self, path: str) -> None:
         """Undo `fail`, so `path` is served normally again."""
@@ -130,6 +136,11 @@ class FakePaprika:
             return _error(401, "Unauthorized.")
 
         failure = self._failures.get(path)
+        if failure is not None and path in self._failures_left:
+            self._failures_left[path] -= 1
+            if self._failures_left[path] <= 0:
+                del self._failures_left[path]
+                self.recover(path)
         if isinstance(failure, BaseException):
             raise failure
         if failure:
